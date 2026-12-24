@@ -385,6 +385,27 @@ describe("wrapLeakedThinkingStream", () => {
 		expect(thinks(result).map(block => block.thinkingSignature)).toEqual([signature]);
 	});
 
+	it("preserves native thinking titles while the block is still streaming", async () => {
+		const script = new Script();
+		const out = wrapLeakedThinkingStream(script.inner);
+		script.emit("thinking_delta", 0, "Running test suite", { titles: true });
+
+		let liveTitle: string | undefined;
+		for await (const event of out) {
+			if (event.type !== "thinking_delta") continue;
+			const block = event.partial.content[event.contentIndex];
+			if (block?.type === "thinking" && block.titles) liveTitle = block.thinking;
+			script.emit("thinking_end", 0, "", { thinkingSignature: "sig" }).done();
+		}
+		expect(liveTitle).toBe("Running test suite");
+		expect((await out.result()).content[0]).toMatchObject({
+			type: "thinking",
+			thinking: "Running test suite",
+			thinkingSignature: "sig",
+			titles: true,
+		});
+	});
+
 	it("emits a late native thinking signature by source index after later blocks start", async () => {
 		const call: ToolCall = { type: "toolCall", id: "call_between", name: "read", arguments: {} };
 		const { events, result } = await run(s =>

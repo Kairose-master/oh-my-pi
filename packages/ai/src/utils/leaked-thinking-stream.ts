@@ -23,8 +23,8 @@
  * fences, so wrapping a provider that already heals (or wrapping twice) is a
  * harmless pass-through. Signatures are load-bearing for Google/Gemini/Vertex
  * thought round-tripping, so text sub-blocks carry the source `textSignature`,
- * forwarded thinking blocks their `thinkingSignature` and `summary` state, and forwarded tool calls
- * their `thoughtSignature`.
+ * forwarded thinking blocks keep their signature and display metadata, and
+ * forwarded tool calls carry their `thoughtSignature`.
  *
  * Modeled on {@link wrapInbandToolStream} / `InbandStreamProjector` in
  * `../dialect/owned-stream.ts`. Native tool-call events are forwarded verbatim;
@@ -78,10 +78,12 @@ function syncToolCall(target: StreamingToolCall, source: StreamingToolCall): voi
 	syncToolCallSymbols(target, source);
 }
 
-/** Copy the replay-relevant state a source thinking block has gained so far. */
+/** Copy the replay and display metadata the source thinking block has gained so far. */
 function adoptThinkingState(target: ThinkingContent, source: ThinkingContent | undefined): void {
 	if (source?.thinkingSignature !== undefined) target.thinkingSignature = source.thinkingSignature;
 	if (source?.summary !== undefined) target.summary = source.summary;
+	if (source?.narration !== undefined) target.narration = source.narration;
+	if (source?.titles !== undefined) target.titles = source.titles;
 }
 
 /**
@@ -261,7 +263,7 @@ class LeakedThinkingProjector {
 		this.#apply(this.#scanner.feed(delta), this.#lastTextSignature, srcIndex);
 	}
 
-	/** Forward a native thinking delta, preserving its source block identity, signature and summary state. */
+	/** Forward a native thinking delta with its source identity and metadata. */
 	thinking(srcIndex: number, delta: string, source: ThinkingContent | undefined): void {
 		let index = this.#thinkingBlocks.get(srcIndex);
 		if (index === undefined) {
@@ -278,8 +280,8 @@ class LeakedThinkingProjector {
 
 	/**
 	 * Finalize a native thinking block by source identity. Its projected end is
-	 * deferred until this event so stream consumers observe the completed
-	 * signature before the block closes, even when later blocks started first.
+	 * deferred until this event so consumers see the completed signature and
+	 * narration flag before the block closes, even when later blocks started first.
 	 *
 	 * A block that never streamed a delta but closes with a signature is
 	 * projected here instead of dropped: Gemini thought signatures arrive via

@@ -7,11 +7,13 @@
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import {
 	servedModelFromAnthropicSignature,
 	servedModelFromOpenRouterReasoning,
 } from "@oh-my-pi/pi-ai/providers/anthropic-signature";
+import { stream } from "@oh-my-pi/pi-ai/stream";
+import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
+import { withOfficialAnthropicEndpoint } from "./helpers";
 import type { AnthropicEvent } from "./helpers/tai10-anthropic";
 import { messageEnd, messageStart, textBlock, thinkingBlock, toolUseBlock } from "./helpers/tai10-anthropic";
 import { stubAnthropicCreate, testModel } from "./helpers/uai2";
@@ -86,13 +88,13 @@ const sonnetModel = testModel("anthropic-messages", "anthropic", "claude-sonnet-
 	baseUrl: "https://api.anthropic.com",
 });
 
-function streamEvents(events: AnthropicEvent[]) {
+function streamEvents(events: AnthropicEvent[], baseUrl = sonnetModel.baseUrl) {
 	stubAnthropicCreate(() => [messageStart(), ...events]);
-	return streamAnthropic(
-		sonnetModel,
+	return stream(
+		{ ...sonnetModel, baseUrl },
 		{ messages: [{ role: "user", content: "17*23?", timestamp: 0 }] },
 		{ apiKey: "sk-ant-test" },
-	).result();
+	);
 }
 
 function varint(value: number): number[] {
@@ -125,6 +127,7 @@ function v4Signature(kind: string, ciphertextBytes = 4): string {
 }
 
 describe("anthropic stream signatures", () => {
+	withOfficialAnthropicEndpoint();
 	afterEach(() => {
 		vi.restoreAllMocks();
 	});
@@ -134,20 +137,39 @@ describe("anthropic stream signatures", () => {
 			...thinkingBlock(0, "391", OPUS_5_SIGNATURE),
 			...textBlock(1, "391"),
 			...messageEnd(),
-		]);
+		]).result();
 
 		expect(message.model).toBe("claude-sonnet-5");
 		expect(message.upstreamModel).toBe("claude-opus-5");
 	});
 
-	it("marks only the thinking block whose signature names it narration", async () => {
+	it.each([
+		["official endpoint", "https://api.anthropic.com"],
+		["custom endpoint", "https://anthropic-proxy.example.test/v1"],
+	])("presents only signed narration as answer text on the %s", async (_, baseUrl) => {
 		// A long reply's signature: past 13k characters on the wire.
 		const narrationSignature = v4Signature("narration", 10_000);
-		const message = await streamEvents([
-			...thinkingBlock(0, "Check the log.", v4Signature("thinking")),
-			...thinkingBlock(1, "The build is running.", narrationSignature),
-			...toolUseBlock(2, "toolu_1", "wait", "{}"),
-			...messageEnd("tool_use"),
+		const response = streamEvents(
+			[
+				...thinkingBlock(0, "Check the log.", v4Signature("thinking")),
+				...thinkingBlock(1, "The build is running.", narrationSignature),
+				...toolUseBlock(2, "toolu_1", "wait", "{}"),
+				...messageEnd("tool_use"),
+			],
+			baseUrl,
+		);
+		const narratedAtEnd: string[] = [];
+		for await (const event of response) {
+			if (event.type !== "thinking_end") continue;
+			const block = event.partial.content[event.contentIndex];
+			if (block?.type === "thinking" && block.narration) narratedAtEnd.push(block.thinking);
+		}
+		expect(narratedAtEnd).toEqual(["The build is running."]);
+
+		const message = await response.result();
+		expect(presentNarrationAsAnswer(message).content.slice(0, 2)).toMatchObject([
+			{ type: "thinking", thinking: "Check the log." },
+			{ type: "text", text: "The build is running." },
 		]);
 
 		const [reasoning, narration] = message.content;
