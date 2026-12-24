@@ -165,6 +165,24 @@ describe("TodoTool operations", () => {
 		expect(session.getTodoPhases?.()).toEqual([]);
 	});
 
+	it("steers a phase object in append items to a shape append accepts (#24286)", async () => {
+		const { session, tool, run } = await init({ Work: ["First"] });
+		const args = { op: "append", items: [{ phase: "Verify", items: ["Run tests"] }] };
+		const params = validateToolArguments(tool, { type: "toolCall", id: "call-1", name: "todo", arguments: args });
+		const result = await tool.execute("call-1", tool.parameters.assert(params));
+		expect(result.isError).toBe(true);
+		expect(text(result)).toContain('append wants items: ["task", ...]');
+		expect(text(result)).not.toContain("list:");
+		expect(layout(session.getTodoPhases?.())).toEqual([["Work", ["First"]]]);
+
+		const retry = await run({ op: "append", phase: "Verify", items: ["Run tests"], list: [] });
+		expect(retry.isError).toBeUndefined();
+		expect(layout(retry.details?.phases)).toEqual([
+			["Work", ["First"]],
+			["Verify", ["Run tests"]],
+		]);
+	});
+
 	it("starts a task out of order, demoting the current one across phases", async () => {
 		const { run } = await init({ A: ["a1", "a2"], B: ["b1"] });
 		const result = await run({ op: "start", task: "b1" });
@@ -397,6 +415,9 @@ describe("TodoTool lenient argument shapes", () => {
 		[{ task: "Something" }, ["Invalid todo arguments", "op"]],
 		[{ items: ["Second"] }, []], // ambiguous with existing todos: replace or append
 		[{ op: "append", phase: "Work", items: [] }, ["Missing items for append operation"]],
+		[{ op: "append", list: [{ phase: "Verify", items: ["A"] }] }, ["list is only for init", "append wants items"]],
+		// Applying `items` alone would silently drop the tasks in `list`.
+		[{ op: "append", items: ["B"], list: [{ phase: "Verify", items: ["A"] }] }, ["list is only for init"]],
 	] as const)("errors on %j without changing state", async (args, messages) => {
 		const { session, run } = setup(work);
 		const result = await run(args);
