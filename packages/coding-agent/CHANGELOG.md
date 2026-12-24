@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Lines made only of tool commands no longer raise a critical bash prompt when a quoted argument contains `$`, `<`, `>`, or a backtick, such as a regex ending in `$` ([#24201](https://github.com/can1357/oh-my-pi/issues/24201)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

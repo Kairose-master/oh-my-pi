@@ -80,6 +80,35 @@ describe("bash gate for tool-command lines", () => {
 		});
 	});
 
+	it("treats quoted and escaped shell characters as argument text (#24201)", () => {
+		const regex = "'^(Startup|Shutdown|AutoPaused)$'";
+		for (const command of [
+			`${COMMENT_TOOL} ${regex}`,
+			`${COMMENT_TOOL} --name-pattern ${regex}; ${ISSUE_TOOL} references; ${ISSUE_TOOL} references`,
+			`${COMMENT_TOOL} 'a < b > c \`d\` $(e)'`,
+			`${COMMENT_TOOL} "a -> b costs \\$5"`,
+			`${COMMENT_TOOL} \\$HOME`,
+		]) {
+			expect(bashApproval(command)).toBe("read");
+		}
+	});
+
+	it("still gates live expansions and commands beside quoted text", () => {
+		for (const command of [
+			`${COMMENT_TOOL} "'$HOME'"`,
+			`${COMMENT_TOOL} "\`cat note.txt\`"`,
+			`${COMMENT_TOOL} '$'$HOME`,
+			`${COMMENT_TOOL} $'it\\'s'`,
+			`${COMMENT_TOOL} 'a$' > /tmp/out`,
+			`${COMMENT_TOOL} 'a$' && echo done`,
+			// The shell reads `#'` as a comment here, so the middle line runs.
+			`${COMMENT_TOOL} hi \\\n#'\necho $HOME\n#'`,
+		]) {
+			expect(bashApproval(command)).toBe("exec");
+		}
+		expect(bashApproval(`${COMMENT_TOOL} 'a$'; reboot`)).toMatchObject({ reason: "Critical pattern detected" });
+	});
+
 	it("keeps its normal decision for anything the scan cannot vouch for", () => {
 		// No `bash.patterns` rule matches, so a plain line resolves to exec tier.
 		for (const command of [
