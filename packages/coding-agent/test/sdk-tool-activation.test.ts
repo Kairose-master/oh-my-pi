@@ -386,6 +386,53 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		}
 	});
 
+	it("sends a native tool for a custom Responses model named after a search engine", async () => {
+		let requestModel: string | undefined;
+		let functionNames: (string | undefined)[] | undefined;
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			routes: {
+				"/v1/responses": {
+					POST: async request => {
+						const payload: { model: string; tools?: { type: string; name?: string }[] } = await request.json();
+						requestModel = payload.model;
+						functionNames = payload.tools?.filter(tool => tool.type === "function").map(tool => tool.name);
+						return new Response(
+							'data: {"type":"response.completed","response":{"id":"resp_ok","status":"completed"}}\n\n',
+							{ headers: { "content-type": "text/event-stream" } },
+						);
+					},
+				},
+			},
+		});
+		cleanups.push(() => server.stop(true));
+
+		const tempDir = makeTempDir();
+		const modelsPath = path.join(tempDir, "models.yml");
+		await Bun.write(
+			modelsPath,
+			Bun.YAML.stringify({
+				providers: {
+					"my-gw": {
+						baseUrl: `${server.url}v1`,
+						api: "openai-responses",
+						apiKey: "test-key",
+						models: [{ id: "deepseek" }],
+					},
+				},
+			}),
+		);
+		const registry = new ModelRegistry(modelRegistry.authStorage, modelsPath);
+		const model = registry.find("my-gw", "deepseek");
+		if (!model) throw new Error("custom model did not load");
+		const session = await open({ modelRegistry: registry, model, toolNames: ["read"] }, tempDir);
+		await session.prompt("Reply OK.");
+
+		expect(requestModel).toBe("deepseek");
+		expect(functionNames).toContain("read");
+	}, 15_000);
+
 	it("forces think and sends reasoning effort off for a Responses turn", async () => {
 		const requestTexts: string[] = [];
 		const sse = (...events: unknown[]): Response =>
