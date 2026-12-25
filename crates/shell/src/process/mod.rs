@@ -40,10 +40,11 @@ pub use self::{
 };
 use crate::{
 	bash::{
-		Budget, Cx, Dialect, Engine, EngineConfig, EventMask, MemStore, ModeId, Origin, Profile,
-		RunId, Script, Shell, ShellInit, Step, Vpid,
+		Budget, Cx, Dialect, Engine, EngineConfig, EventMask, MemStore, ModeId, Origin, Platform,
+		Profile, RunId, Script, Shell, ShellInit, Step, Vpid,
 		diag::strerror,
 		invocation::{self, ShellArgs},
+		path_separator,
 		store::OptId,
 		zshopt::ZshOpt,
 	},
@@ -128,19 +129,22 @@ fn os_path(bytes: &[u8]) -> PathBuf {
 	PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
-/// `PATH` of `env`, or the shell's default when unset.
-fn search_path(env: &[(BString, BString)]) -> BString {
+/// The directories of `env`'s `PATH`, or of the shell's default when unset,
+/// split as `platform` separates them.
+fn search_path(env: &[(BString, BString)], platform: Platform) -> impl Iterator<Item = &[u8]> {
 	env.iter()
 		.find(|(n, _)| n.as_slice() == b"PATH")
-		.map_or_else(|| BString::from(invocation::DEFAULT_PATH), |(_, v)| v.clone())
+		.map_or_else(|| invocation::default_path(platform).as_bytes(), |(_, v)| v.as_slice())
+		.split(move |&c| c == path_separator(platform))
 }
 
 /// Read the script operand as bash's `open_shell_script` does.
 ///
 /// zsh's `setupshin` for the zsh dialect ([`read_zsh_script`]): a name without
 /// `/` that is not in the current directory is looked up in `PATH` (bash's
-/// default when unset); a directory or a binary file (a NUL on the first
-/// line of the first 80 bytes) is refused (126); a missing file is 127.
+/// default when unset; separated as on `platform`); a directory or a binary
+/// file (a NUL on the first line of the first 80 bytes) is refused (126); a
+/// missing file is 127.
 /// Errors before the file opens are prefixed with the shell's name, later
 /// ones with the script's (`$0`). Returns the path opened and the text.
 ///
@@ -151,9 +155,10 @@ pub fn read_script(
 	args: &ShellArgs,
 	script: &[u8],
 	env: &[(BString, BString)],
+	platform: Platform,
 ) -> Result<(BString, Vec<u8>), ScriptError> {
 	if args.mode.dialect() == Dialect::Zsh {
-		return read_zsh_script(args, script, env);
+		return read_zsh_script(args, script, env, platform);
 	}
 	let mut path = BString::from(script);
 	let mut opened = fs::File::open(os_path(&path));
@@ -163,7 +168,7 @@ pub fn read_script(
 	{
 		// bash's `find_path_file`: the first file of that name in `PATH` (an
 		// empty entry is the current directory).
-		let found = search_path(env).split(|&c| c == b':').find_map(|dir| {
+		let found = search_path(env, platform).find_map(|dir| {
 			let mut cand = BString::from(if dir.is_empty() { &b"."[..] } else { dir });
 			cand.push(b'/');
 			cand.extend_from_slice(script);
@@ -206,8 +211,9 @@ pub fn read_script(
 /// zsh 5.9 `setupshin`: the script operand as given (not a directory).
 ///
 /// Failing that, under `pathscript` (on in the sh and ksh emulations) a
-/// name without `/` is looked up in `PATH` (`pathprog`). Anything else is
-/// zsh's `NAME: can't open input file: SCRIPT`, status 127.
+/// name without `/` is looked up in `PATH` (`pathprog`; separated as on
+/// `platform`). Anything else is zsh's `NAME: can't open input file: SCRIPT`,
+/// status 127.
 ///
 /// # Errors
 ///
@@ -216,6 +222,7 @@ pub fn read_zsh_script(
 	args: &ShellArgs,
 	script: &[u8],
 	env: &[(BString, BString)],
+	platform: Platform,
 ) -> Result<(BString, Vec<u8>), ScriptError> {
 	let usable = |p: &[u8]| fs::metadata(os_path(p)).is_ok_and(|m| !m.is_dir());
 	let pathscript = args
@@ -227,7 +234,7 @@ pub fn read_zsh_script(
 	let path = if usable(script) {
 		Some(BString::from(script))
 	} else if pathscript && !script.contains(&b'/') {
-		search_path(env).split(|&c| c == b':').find_map(|dir| {
+		search_path(env, platform).find_map(|dir| {
 			let mut cand = BString::from(dir);
 			cand.push(b'/');
 			cand.extend_from_slice(script);
@@ -271,7 +278,7 @@ pub fn input(
 			Ok(Input { source: cmd.to_vec(), origin: Origin::Command, argv0, args: args.args.clone() })
 		},
 		invocation::Input::Script(script) => {
-			let (path, source) = read_script(args, script, env)?;
+			let (path, source) = read_script(args, script, env, Platform::current())?;
 			Ok(Input { source, origin: Origin::File(path), argv0, args: args.args.clone() })
 		},
 		invocation::Input::Stdin if whole_stdin => {
@@ -859,13 +866,45 @@ pub fn wait_runnable(parker: &mut Parker, shell: &Shell, root: Vpid, callouts: &
 	}
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The script operand is found in the first of two `PATH` directories. The
+	/// Windows one has a `:` in its name, as every drive path does.
+	#[test]
+	fn a_script_operand_is_found_on_the_platforms_path() {
+		let root = tempfile::tempdir().expect("PATH fixture");
+		// On a Windows host the drive supplies the `:`, which no name may hold.
+		let drive = if cfg!(windows) { "first" } else { "C:first" };
+		let mut rows = vec![(Platform::Windows, drive, ';')];
+		if cfg!(unix) {
+			rows.push((Platform::Linux, "first", ':'));
+		}
+		for (platform, first, separator) in rows {
+			let first = root.path().join(first);
+			fs::create_dir_all(&first).expect("first directory");
+			fs::write(first.join("hello.sh"), "echo found\n").expect("script");
+			let (first, last) = (first.display(), root.path().join("last"));
+			let path = format!("{first}{separator}{}", last.display());
+			let env = [(BString::from("PATH"), BString::from(path))];
+			for argv in [&["bash", "hello.sh"][..], &["zsh", "-o", "pathscript", "hello.sh"]] {
+				let argv: Vec<BString> = argv.iter().map(|&a| BString::from(a)).collect();
+				let Ok(args) = ShellArgs::parse(&argv) else {
+					panic!("{argv:?} parses");
+				};
+				let found = read_script(&args, b"hello.sh", &env, platform)
+					.map_err(|err| (BString::from(err.text), err.status));
+				let want = (BString::from(format!("{first}/hello.sh")), b"echo found\n".to_vec());
+				assert_eq!(found, Ok(want), "{argv:?} on {platform:?}");
+			}
+		}
+	}
 
 	/// A zsh on `PATH` (an MSYS2 or Git for Windows `…\usr\bin`) lends its
 	/// function library: `fpath` lists its site and library directories,
 	/// spelled with `/`, ahead of the default install directories.
+	#[cfg(windows)]
 	#[test]
 	fn fpath_comes_from_the_zsh_on_path() {
 		let root = tempfile::tempdir().expect("zsh install fixture");
@@ -892,6 +931,7 @@ mod tests {
 
 	/// Windows spells the search path `Path`; imported verbatim, zsh saw no
 	/// `PATH`, fell back to `/bin:/usr/bin:…` and found no program by name.
+	#[cfg(windows)]
 	#[test]
 	fn windows_path_is_imported_as_path() {
 		let env = [("Path", "C:\\Windows;C:\\tools"), ("Other", "x")]
