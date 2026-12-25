@@ -6,11 +6,10 @@
  * leaving every structural token byte-exact.
  *
  * The file is processed line by line. Lines that are blank, Markdown headings,
- * XML tags, or Handlebars directives are preserved verbatim. Prose lines have
- * their list/indent prefix and any wrapping `{{#…}}`/`{{/…}}` block tokens
- * peeled off; the remaining sentence keeps its inline code/tags/URLs/template
- * expressions visible and is sent to an LLM (Sonnet 5.6 via OpenRouter by
- * default) in small id-keyed JSON batches that run in parallel. Each response
+ * XML tags, or template directives are preserved verbatim. Prose lines have
+ * their list/indent prefix and wrapping template tokens peeled off. The remaining
+ * sentence keeps inline code, tags, URLs, and template tokens visible and goes
+ * to an LLM in small id-keyed JSON batches that run in parallel. Each response
  * is validated — every fragile token must survive — and any line whose rewrite
  * drops a token falls back to its original text.
  *
@@ -58,8 +57,15 @@ const PROMPT_GLOBS = [
 	"packages/typescript-edit-benchmark/src/prompts/*.md",
 ];
 
-/** Matches one inline token that must survive a rewrite untouched. */
-const FRAGILE_RE = /\{\{[^}]*\}\}|<[^>]*>|`[^`]*`|[A-Za-z][\w+.-]*:\/\/\S+/g;
+const TEMPLATE_TOKEN =
+	/\{\{[^}]*\}\}|\{%(?:[^%"']|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|%(?!\}))*%\}|\{#(?:[^#]|#(?!\}))*#\}/;
+const LEADING_TEMPLATE_TOKEN = new RegExp(String.raw`^\s*(?:${TEMPLATE_TOKEN.source})\s*`);
+const TRAILING_TEMPLATE_TOKEN = new RegExp(String.raw`\s*(?:${TEMPLATE_TOKEN.source})\s*$`);
+
+const MARKDOWN_TOKEN = /<[^>]*>|`[^`]*`|[A-Za-z][\w+.-]*:\/\/\S+/;
+
+/** Matches inline tokens that must survive a rewrite untouched. */
+const FRAGILE_RE = new RegExp(`${TEMPLATE_TOKEN.source}|${MARKDOWN_TOKEN.source}`, "g");
 
 export interface ProseEntry {
 	/** Index into the file's line array. */
@@ -87,8 +93,8 @@ export interface RewriteItem {
 }
 
 /**
- * Rewrite a batch of fragments. Returns a map of `id` -> validated rewritten
- * text; an id absent from the map could not be rewritten (caller keeps original).
+ * Rewrite a batch of fragments. An id absent from the returned map keeps its
+ * original text.
  */
 export type RewriteChunk = (items: RewriteItem[]) => Promise<Map<number, string>>;
 
@@ -96,24 +102,24 @@ export type RewriteChunk = (items: RewriteItem[]) => Promise<Map<number, string>
  * Split a line into a verbatim `prefix`, a rewritable `core`, and a verbatim
  * `suffix`. Invariant: `prefix + core + suffix === line`.
  *
- * `prefix` absorbs leading whitespace, any leading `{{…}}` block tokens, and a
- * single list/ordered marker. `suffix` absorbs trailing `{{…}}` tokens.
+ * `prefix` absorbs leading whitespace and template tokens, then one list
+ * marker. `suffix` absorbs trailing template tokens.
  */
 export function peel(line: string): { prefix: string; core: string; suffix: string } {
 	let s = line;
 	let suffix = "";
 	for (;;) {
-		const m = s.match(/(\s*\{\{[^}]*\}\}\s*)$/);
+		const m = s.match(TRAILING_TEMPLATE_TOKEN);
 		if (!m) break;
-		suffix = m[1] + suffix;
-		s = s.slice(0, s.length - m[1].length);
+		suffix = m[0] + suffix;
+		s = s.slice(0, s.length - m[0].length);
 	}
 	let prefix = "";
 	for (;;) {
-		const m = s.match(/^(\s*\{\{[^}]*\}\}\s*)/);
+		const m = s.match(LEADING_TEMPLATE_TOKEN);
 		if (!m) break;
-		prefix += m[1];
-		s = s.slice(m[1].length);
+		prefix += m[0];
+		s = s.slice(m[0].length);
 	}
 	const marker = s.match(/^(\s*(?:[-*+]\s+|\d+\.\s+))/);
 	if (marker) {
@@ -127,22 +133,17 @@ export function peel(line: string): { prefix: string; core: string; suffix: stri
  * Decide whether a line is structural (kept verbatim) rather than prose.
  *
  * Verbatim when: blank, a Markdown heading or horizontal rule, or — after
- * stripping Handlebars expressions, XML tags, code spans, and URLs — it carries
- * fewer than three alphabetic words and no sentence-ending punctuation. That
- * leaves XML tags, Handlebars directives, template-data list items, and short
- * `token: label` definition rows untouched while still catching wrapped prose
- * such as `{{#has tools "read"}}- file/dir reads …{{/has}}`.
+ * stripping template tokens, XML tags, code spans, and URLs — it carries fewer
+ * than three alphabetic words and no sentence-ending punctuation. That leaves
+ * directives, template-data list items, and short `token: label` rows untouched
+ * while still catching wrapped prose.
  */
 export function isVerbatimLine(line: string): boolean {
 	const t = line.trim();
 	if (t === "") return true;
 	if (/^#{1,6}\s/.test(t)) return true; // markdown heading
 	if (/^[-*=_]{3,}\s*$/.test(t)) return true; // rule / heading underline
-	const residue = t
-		.replace(/\{\{[^}]*\}\}/g, " ")
-		.replace(/<[^>]*>/g, " ")
-		.replace(/`[^`]*`/g, " ")
-		.replace(/[A-Za-z][\w+.-]*:\/\/\S+/g, " ");
+	const residue = t.replace(FRAGILE_RE, " ");
 	const words = residue.match(/[A-Za-z]{2,}/g) ?? [];
 	if (words.length === 0) return true;
 	const hasSentencePunct = /[.;?!]/.test(residue);
@@ -152,14 +153,20 @@ export function isVerbatimLine(line: string): boolean {
 
 /**
  * Verify a rewritten core still carries every fragile token from the original,
- * counting multiplicity. A dropped or reworded token (`{{…}}`, code span, tag,
- * URL) fails the check so the caller can fall back to the original line.
+ * counting multiplicity. A dropped or reworded token fails the check so the
+ * caller can fall back to the original line.
  */
 export function preservesTokens(rewritten: string, tokens: readonly string[]): boolean {
+	if (tokens.length === 0) return true;
 	const want = new Map<string, number>();
 	for (const tok of tokens) want.set(tok, (want.get(tok) ?? 0) + 1);
 	for (const [tok, n] of want) {
-		if (rewritten.split(tok).length - 1 < n) return false;
+		let from = 0;
+		for (let i = 0; i < n; i++) {
+			const at = rewritten.indexOf(tok, from);
+			if (at === -1) return false;
+			from = at + tok.length;
+		}
 	}
 	return true;
 }
@@ -300,7 +307,10 @@ export async function rewriteAll(
 		}
 		const out = group.map(entry => {
 			const candidate = map.get(entry.lineIndex);
-			return { entry, text: candidate ?? entry.core, ok: candidate != null };
+			if (candidate != null && preservesTokens(candidate, entry.tokens)) {
+				return { entry, text: candidate, ok: true };
+			}
+			return { entry, text: entry.core, ok: false };
 		});
 		done += group.length;
 		opts.onProgress?.(done, toRewrite.length);

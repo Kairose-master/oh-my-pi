@@ -36,25 +36,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-
-def find_agent_prompts() -> Path:
-    for parent in HERE.parents:
-        for candidate in (
-            parent / "packages" / "agent" / "src" / "compaction" / "prompts",
-            parent / "agent" / "src" / "compaction" / "prompts",
-        ):
-            if candidate.exists():
-                return candidate
-    raise FileNotFoundError("Could not find agent compaction prompts")
-
-
 sys.path.insert(0, str(HERE))
 
 import squad  # noqa: E402
 from anthropic_api import complete, image_block, load_api_key  # noqa: E402
 from bdf import VARIANTS, FontCfg, capacity, render  # noqa: E402
+from benchmark_prompts import agent_prompt  # noqa: E402
 
-AGENT_PROMPTS = find_agent_prompts()
 CACHE = HERE / ".cache"
 QA_CACHE = CACHE / "qa"
 RESULTS = HERE / "results"
@@ -101,12 +89,6 @@ def sha8(*parts: str) -> str:
 
 def load_prompt(name: str) -> str:
     return (HERE / "prompts" / name).read_text()
-
-
-def agent_prompt(name: str) -> str:
-    text = (AGENT_PROMPTS / name).read_text()
-    # Drop unused Handlebars conditionals (no custom focus in this eval).
-    return re.sub(r"\{\{#if .*?\{\{/if\}\}\n?", "", text, flags=re.DOTALL)
 
 
 def cached_complete(api_key: str, model: str, messages: list[dict], fresh: bool, **kw) -> tuple[str, dict]:
