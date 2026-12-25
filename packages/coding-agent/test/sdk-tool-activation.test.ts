@@ -387,17 +387,18 @@ describe("createAgentSession defaultInactive tool activation", () => {
 	});
 
 	it("sends a native tool for a custom Responses model named after a search engine", async () => {
+		const requestSchema = type({ model: "string", "tools?": type({ type: "string", "name?": "string" }).array() });
 		let requestModel: string | undefined;
-		let functionNames: (string | undefined)[] | undefined;
+		let hasReadTool: boolean | undefined;
 		const server = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
 			routes: {
 				"/v1/responses": {
 					POST: async request => {
-						const payload: { model: string; tools?: { type: string; name?: string }[] } = await request.json();
+						const payload = requestSchema.assert(await request.json());
 						requestModel = payload.model;
-						functionNames = payload.tools?.filter(tool => tool.type === "function").map(tool => tool.name);
+						hasReadTool = payload.tools?.some(tool => tool.type === "function" && tool.name === "read");
 						return new Response(
 							'data: {"type":"response.completed","response":{"id":"resp_ok","status":"completed"}}\n\n',
 							{ headers: { "content-type": "text/event-stream" } },
@@ -430,7 +431,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		await session.prompt("Reply OK.");
 
 		expect(requestModel).toBe("deepseek");
-		expect(functionNames).toContain("read");
+		expect(hasReadTool).toBe(true);
 	}, 15_000);
 
 	it("forces think and sends reasoning effort off for a Responses turn", async () => {
